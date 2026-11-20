@@ -1,0 +1,82 @@
+[
+  {
+    "id": "selectAll",
+    "type": "menu",
+    "label": "Select All",
+    "category": "Выделение",
+    "commandID": 1017,
+    "aliases": ["выделить всё", "выделить все", "select all"]
+  },
+  {
+    "id": "deselect",
+    "type": "builtin",
+    "action": "deselect",
+    "label": "Deselect",
+    "category": "Выделение",
+    "aliases": ["снять выделение", "отменить выделение", "deselect"]
+  },
+  {
+    "id": "inverseSelection",
+    "type": "builtin",
+    "action": "inverseSelection",
+    "label": "Inverse Selection",
+    "category": "Выделение",
+    "aliases": ["инвертировать выделение", "инверсия выделения", "inverse"]
+  },
+  {
+    "id": "newLayer",
+    "type": "builtin",
+    "action": "newLayer",
+    "label": "New Layer",
+    "category": "Слои",
+    "aliases": ["новый слой", "создать слой", "layer new"]
+  },
+  {
+    "id": "duplicateLayer",
+    "type": "builtin",
+    "action": "duplicateLayer",
+    "label": "Duplicate Layer",
+    "category": "Слои",
+    "aliases": ["дублировать слой", "копия слоя", "duplicate layer"]
+  },
+  {
+    "id": "newGroup",
+    "type": "builtin",
+    "action": "newGroup",
+    "label": "New Layer Group",
+    "category": "Слои",
+    "aliases": ["новая группа", "создать группу", "группа слоёв", "group"]
+  },
+  {
+    "id": "mergeVisible",
+    "type": "builtin",
+    "action": "mergeVisible",
+    "label": "Merge Visible Layers",
+    "category": "Слои",
+    "aliases": ["объединить видимые", "слить видимые", "merge visible"]
+  },
+  {
+    "id": "duplicateDocument",
+    "type": "builtin",
+    "action": "duplicateDocument",
+    "label": "Duplicate Document",
+    "category": "Документ",
+    "aliases": ["дублировать документ", "копия документа", "duplicate document"]
+  },
+  {
+    "id": "saveDocument",
+    "type": "builtin",
+    "action": "saveDocument",
+    "label": "Save Document",
+    "category": "Документ",
+    "aliases": ["сохранить", "сохранить документ", "save"]
+  },
+  {
+    "id": "revealAll",
+    "type": "builtin",
+    "action": "revealAll",
+    "label": "Reveal All",
+    "category": "Изображение",
+    "aliases": ["показать всё", "показать все", "reveal all"]
+  }
+]

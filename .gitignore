@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+._*
+# Photoshop autosave and temporary files
+*.psb~
+*.psd~
+*.tmp
+__pycache__/
+node_modules/
+# Personal work files: do not publish PSD/images by accident
+*.psd
+*.psb
+*.ccx
+# Secrets
+.env
+.env.*
+*.pem
+*.key

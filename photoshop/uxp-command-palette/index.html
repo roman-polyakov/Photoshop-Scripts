@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <dialog id="palette" class="palette" aria-label="Command Palette">
+        <div class="search-line">
+            <div class="search-icon">⌕</div>
+            <input id="query" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="Поиск по меню, панелям и Actions…" aria-label="Поиск команды">
+            <div id="count" class="count"></div>
+        </div>
+        <div class="filter-line">
+            <select id="scope" aria-label="Категория команд">
+                <option value="all">Все команды</option>
+                <option value="menu">Меню Photoshop</option>
+                <option value="panels">Панели</option>
+                <option value="actions">Actions</option>
+                <option value="builtin">UXP-команды</option>
+                <option value="custom">Мои команды</option>
+            </select>
+            <div id="status" class="status" title="Обнаруженные команды"></div>
+        </div>
+        <div class="section-label" id="sectionLabel">КОМАНДЫ</div>
+        <div id="results" class="results" role="listbox" aria-label="Найденные команды"></div>
+        <div class="footer">
+            <div class="keys"><kbd>↑</kbd><kbd>↓</kbd> выбор <kbd>↵</kbd> запустить <kbd>Esc</kbd> закрыть</div>
+            <button type="button" id="manageBtn" title="Добавить или удалить команду меню">＋ Команды</button>
+        </div>
+    </dialog>
+
+    <dialog id="manager" class="manager" aria-label="Управление командами">
+        <h2>Добавить команду меню</h2>
+        <p class="help">Основное меню Photoshop добавляется автоматически. Здесь можно зарегистрировать команды <b>внутренних меню панелей</b> по известному commandID (или другие команды, не найденные автоматически).</p>
+        <label for="cmdType">Тип команды</label>
+        <select id="cmdType">
+            <option value="panel">Команда внутреннего меню панели</option>
+            <option value="menu">Другая команда Photoshop по ID</option>
+        </select>
+        <label for="cmdName">Название</label>
+        <input id="cmdName" type="text" placeholder="Например, Gaussian Blur">
+        <label for="cmdId">commandID (целое число)</label>
+        <input id="cmdId" type="text" placeholder="Например, 1017">
+        <label for="cmdAliases">Синонимы, через запятую</label>
+        <input id="cmdAliases" type="text" placeholder="размытие, гаусс">
+        <div id="managerError" class="error"></div>
+        <div class="manager-buttons">
+            <button id="cancelManage" type="button">Отмена</button>
+            <button id="saveManage" class="primary" type="button">Добавить</button>
+        </div>
+        <div class="section-label">МОИ КОМАНДЫ</div>
+        <div id="customList" class="custom-list"></div>
+    </dialog>
+
+    <script src="main.js"></script>
+</body>
+</html>

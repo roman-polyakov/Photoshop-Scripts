@@ -1,0 +1,455 @@
+/*
+ * Sticker Layer Splitter v1.2 — Photoshop / Photoshop Beta
+ * File > Scripts > Browse... > Sticker_Layer_Splitter.psjs
+ *
+ * Splits disconnected alpha regions of ONE RGB raster layer into separate
+ * raster layers. Preserves original coordinates and RGBA pixel values.
+ * Original layer stays in the document and is hidden after success.
+ *
+ * v1.2: large-image implementation. NEVER holds full-image RGBA, pixel labels
+ * or flood-fill queues in RAM. Uses tiled alpha scanning, run-length connected
+ * components, union-find across scanlines and tiled pixel writes.
+ *
+ * Connectivity 8: diagonally touching opaque pixels are connected.
+ */
+
+const SETTINGS = {
+    alphaThreshold: 0,      // 0: every pixel with alpha > 0 belongs to a sticker.
+    connectivity: 8,        // 8: diagonal contacts connect; 4: only edges connect.
+    minPixels: 1,           // Ignore alpha islands smaller than this pixel count.
+    maxIslands: 800,        // Safety limit on the number of output layers.
+    maxRuns: 2000000,      // Safety limit for heavily fragmented/noisy images.
+    scanTileRows: 192,      // Scanned width x 192 rows at a time.
+    outputTileWidth: 512,  // Output written as tiles, not giant rectangles.
+    outputTileHeight: 192
+};
+
+const ps = require('photoshop');
+const { app, core, imaging, constants } = ps;
+
+function errorText(error) {
+    return error && error.message ? error.message : String(error);
+}
+
+function checkCancelled(context) {
+    if (context && context.isCancelled) throw new Error('Operation cancelled.');
+}
+
+// Read a full-resolution sub-rectangle. Photoshop may trim returned bounds to
+// nonempty pixels, so consumers must use the ACTUAL sourceBounds coordinates.
+// This helper disposes PhotoshopImageData after the consumer has finished.
+async function withSourceTile(doc, layer, bounds, usePixels) {
+    const returned = await imaging.getPixels({
+        documentID: doc.id,
+        layerID: layer.id,
+        sourceBounds: bounds,
+        colorSpace: 'RGB',
+        componentSize: -1,
+        applyAlpha: false
+    });
+    const img = returned && returned.imageData;
+    if (!img) {
+        return await usePixels({ data: null, width: 0, height: 0,
+            left: bounds.left, top: bounds.top,
+            componentSize: null, colorProfile: '' });
+    }
+    try {
+        if (returned.level !== undefined && returned.level !== 0) {
+            throw new Error('Photoshop used cache level ' + returned.level +
+                ' instead of full-resolution pixels.');
+        }
+        if (!img.hasAlpha || img.components !== 4) {
+            throw new Error('The selected raster layer must provide RGBA pixels. ' +
+                'Photoshop returned ' + img.components + ' components.');
+        }
+        const pixels = await img.getData({ chunky: true });
+        if (pixels.length !== img.width * img.height * 4) {
+            throw new Error('Photoshop returned an unexpected pixel buffer length.');
+        }
+        const actual = returned.sourceBounds || bounds;
+        const left = Math.round(actual.left);
+        const top = Math.round(actual.top);
+        if (left < bounds.left || top < bounds.top ||
+            left + img.width > bounds.right || top + img.height > bounds.bottom) {
+            throw new Error('Returned pixel bounds fall outside the requested tile.');
+        }
+        return await usePixels({ data: pixels, width: img.width,
+            height: img.height, left, top,
+            componentSize: img.componentSize, colorProfile: img.colorProfile || '' });
+    } finally {
+        img.dispose();
+    }
+}
+
+// Union-find for runs instead of pixels. Each run is a contiguous alpha-positive
+// horizontal interval. The union operation also merges area and bounding boxes.
+function RunComponents(settings) {
+    this.settings = settings;
+    this.parent = [];
+    this.rank = [];
+    this.area = [];
+    this.left = [];
+    this.top = [];
+    this.right = [];
+    this.bottom = [];
+    this.rows = [];  // Each row contains only its alpha-positive runs.
+    this.previous = [];
+    this.rowCount = 0;
+    this.alphaPixels = 0;
+}
+
+RunComponents.prototype.find = function (id) {
+    let p = id;
+    while (this.parent[p] !== p) p = this.parent[p];
+    while (this.parent[id] !== id) {
+        const next = this.parent[id];
+        this.parent[id] = p;
+        id = next;
+    }
+    return p;
+};
+
+RunComponents.prototype.union = function (a, b) {
+    a = this.find(a); b = this.find(b);
+    if (a === b) return a;
+    if (this.rank[a] < this.rank[b]) { const tmp = a; a = b; b = tmp; }
+    this.parent[b] = a;
+    if (this.rank[a] === this.rank[b]) this.rank[a]++;
+    this.area[a] += this.area[b];
+    if (this.left[b] < this.left[a]) this.left[a] = this.left[b];
+    if (this.top[b] < this.top[a]) this.top[a] = this.top[b];
+    if (this.right[b] > this.right[a]) this.right[a] = this.right[b];
+    if (this.bottom[b] > this.bottom[a]) this.bottom[a] = this.bottom[b];
+    return a;
+};
+
+RunComponents.prototype.add = function (left, right, y) {
+    if (this.parent.length >= this.settings.maxRuns) {
+        throw new Error('More than ' + this.settings.maxRuns + ' horizontal ' +
+            'alpha runs. The layer has unusually fragmented transparency.');
+    }
+    const id = this.parent.length;
+    this.parent.push(id);
+    this.rank.push(0);
+    this.area.push(right - left);
+    this.left.push(left);
+    this.right.push(right);
+    this.top.push(y);
+    this.bottom.push(y + 1);
+    this.alphaPixels += right - left;
+    return { left, right, id };
+};
+
+RunComponents.prototype.pushRow = function (runs) {
+    const previous = this.previous;
+    const margin = this.settings.connectivity === 8 ? 1 : 0;
+    let p = 0;
+    for (let i = 0; i < runs.length; i++) {
+        const curr = runs[i];
+        while (p < previous.length && previous[p].right <= curr.left - margin) p++;
+        for (let k = p; k < previous.length; k++) {
+            const old = previous[k];
+            if (old.left >= curr.right + margin) break;
+            // Intervals are [left, right): an edge overlap is enough for 4-connectivity.
+            if (old.right > curr.left - margin && old.left < curr.right + margin) {
+                this.union(curr.id, old.id);
+            }
+        }
+    }
+    this.rows.push(runs);
+    this.previous = runs;
+    this.rowCount++;
+};
+
+RunComponents.prototype.complete = function () {
+    const found = [];
+    for (let i = 0; i < this.parent.length; i++) {
+        if (this.find(i) !== i) continue;
+        if (this.area[i] < this.settings.minPixels) continue;
+        found.push({ id: i, area: this.area[i], left: this.left[i],
+            right: this.right[i], top: this.top[i], bottom: this.bottom[i] });
+    }
+    if (found.length > this.settings.maxIslands) {
+        throw new Error('Found ' + found.length + ' separate stickers. Limit is ' +
+            this.settings.maxIslands + '. Raise minPixels or maxIslands in SETTINGS.');
+    }
+    // Stable output numbering: top to bottom, then left to right.
+    found.sort((a, b) => a.top - b.top || a.left - b.left || a.id - b.id);
+    return found;
+};
+
+function runsFromTileRow(tile, absoluteY, threshold, components, addRun) {
+    const runs = [];
+    if (!tile.data || absoluteY < tile.top || absoluteY >= tile.top + tile.height) {
+        return runs;
+    }
+    const yOffset = absoluteY - tile.top;
+    const rowBase = yOffset * tile.width * components;
+    let start = -1;
+    for (let x = 0; x < tile.width; x++) {
+        const isObject = tile.data[rowBase + x * components + components - 1] > threshold;
+        if (isObject) {
+            if (start === -1) start = x;
+        } else if (start !== -1) {
+            runs.push(addRun(tile.left + start, tile.left + x, absoluteY));
+            start = -1;
+        }
+    }
+    if (start !== -1) runs.push(addRun(tile.left + start, tile.left + tile.width, absoluteY));
+    return runs;
+}
+
+async function scanAlpha(doc, layer, fullBounds, context) {
+    const components = new RunComponents(SETTINGS);
+    const allRows = fullBounds.bottom - fullBounds.top;
+    let componentSize = null;
+    let colorProfile = '';
+
+    for (let y = fullBounds.top; y < fullBounds.bottom; y += SETTINGS.scanTileRows) {
+        checkCancelled(context);
+        const bottom = Math.min(fullBounds.bottom, y + SETTINGS.scanTileRows);
+        const region = { left: fullBounds.left, top: y,
+            right: fullBounds.right, bottom };
+        await withSourceTile(doc, layer, region, async tile => {
+            if (tile.data) {
+                if (componentSize !== null && componentSize !== tile.componentSize) {
+                    throw new Error('Inconsistent pixel component depth in source tiles.');
+                }
+                componentSize = tile.componentSize;
+                colorProfile = tile.componentSize === 32
+                    ? tile.colorProfile.replace(/\s*\(Linear RGB Profile\)\s*$/, '')
+                    : tile.colorProfile;
+            }
+            for (let row = y; row < bottom; row++) {
+                const runs = runsFromTileRow(tile, row, SETTINGS.alphaThreshold, 4,
+                    (left, right, atY) => components.add(left, right, atY));
+                components.pushRow(runs);
+            }
+        });
+        context.reportProgress({ value: 0.04 + 0.41 * ((bottom - fullBounds.top) / allRows),
+            commandName: 'Scanning transparency: ' + (bottom - fullBounds.top) + '/' + allRows + ' rows' });
+    }
+    return { components, islands: components.complete(), componentSize, colorProfile };
+}
+
+// Returns only those alpha spans owned by this connected component which
+// overlap the requested tile. Empty tiles are omitted entirely.
+function spansForIsland(components, island, sourceBounds, rect) {
+    const spans = [];
+    for (let y = rect.top; y < rect.bottom; y++) {
+        const inRow = components.rows[y - sourceBounds.top] || [];
+        for (let j = 0; j < inRow.length; j++) {
+            const run = inRow[j];
+            if (run.right <= rect.left) continue;
+            if (run.left >= rect.right) break;
+            if (components.find(run.id) !== island.id) continue;
+            spans.push({ y, left: Math.max(run.left, rect.left),
+                right: Math.min(run.right, rect.right) });
+        }
+    }
+    return spans;
+}
+
+function copySpans(tile, rect, spans, componentSize) {
+    const width = rect.right - rect.left;
+    const height = rect.bottom - rect.top;
+    const arrayType = componentSize === 32 ? Float32Array :
+        componentSize === 16 ? Uint16Array : Uint8Array;
+    const output = new arrayType(width * height * 4);
+    if (!tile.data) throw new Error('Photoshop returned no source data for a non-empty sticker tile.');
+    for (let i = 0; i < spans.length; i++) {
+        const span = spans[i];
+        const y = span.y;
+        const x0 = Math.max(span.left, tile.left);
+        const x1 = Math.min(span.right, tile.left + tile.width);
+        if (y < tile.top || y >= tile.top + tile.height || x1 <= x0) {
+            throw new Error('A sticker alpha span fell outside Photoshop source pixels.');
+        }
+        const from = ((y - tile.top) * tile.width + (x0 - tile.left)) * 4;
+        const into = ((y - rect.top) * width + (x0 - rect.left)) * 4;
+        output.set(tile.data.subarray(from, from + (x1 - x0) * 4), into);
+        if (x0 !== span.left || x1 !== span.right) {
+            throw new Error('Photoshop trimmed nontransparent sticker pixels unexpectedly.');
+        }
+    }
+    return output;
+}
+
+async function writeSticker(doc, source, target, sourceBounds, island,
+    components, format, context, onProgress) {
+    let firstTile = true;
+    let writtenTiles = 0;
+    for (let top = island.top; top < island.bottom; top += SETTINGS.outputTileHeight) {
+        for (let left = island.left; left < island.right; left += SETTINGS.outputTileWidth) {
+            checkCancelled(context);
+            const rect = { left, top,
+                right: Math.min(island.right, left + SETTINGS.outputTileWidth),
+                bottom: Math.min(island.bottom, top + SETTINGS.outputTileHeight) };
+            const spans = spansForIsland(components, island, sourceBounds, rect);
+            if (spans.length) {
+                await withSourceTile(doc, source, rect, async tile => {
+                    if (tile.componentSize !== format.componentSize) {
+                        throw new Error('Source component depth changed during output.');
+                    }
+                    const pixels = copySpans(tile, rect, spans, format.componentSize);
+                    let img = null;
+                    try {
+                        img = await imaging.createImageDataFromBuffer(pixels, {
+                            width: rect.right - rect.left,
+                            height: rect.bottom - rect.top,
+                            components: 4,
+                            componentSize: format.componentSize,
+                            chunky: true,
+                            colorSpace: 'RGB',
+                            colorProfile: format.colorProfile
+                        });
+                        await imaging.putPixels({
+                            documentID: doc.id,
+                            layerID: target.id,
+                            imageData: img,
+                            replace: firstTile,
+                            targetBounds: { left: rect.left, top: rect.top }
+                        });
+                    } finally {
+                        if (img) img.dispose();
+                    }
+                });
+                firstTile = false;
+                writtenTiles++;
+            }
+            onProgress();
+        }
+    }
+    if (!writtenTiles) throw new Error('No pixel tiles were written for sticker component ' + island.id + '.');
+    return writtenTiles;
+}
+
+async function runSplit(context) {
+    let stage = 'Checking the document';
+    const doc = app.activeDocument;
+    if (!doc) throw new Error('Open a document first.');
+    if (!doc.activeLayers || doc.activeLayers.length !== 1) {
+        throw new Error('Select exactly ONE raster layer containing all stickers.');
+    }
+    const source = doc.activeLayers[0];
+    if (doc.mode !== constants.DocumentMode.RGB) {
+        throw new Error('Only RGB documents are supported.');
+    }
+    if (source.kind !== constants.LayerKind.NORMAL || source.isBackgroundLayer) {
+        throw new Error('Select an ordinary transparent pixel layer, not a Smart Object or Background.');
+    }
+    if (source.locked || source.isClippingMask) {
+        throw new Error('Unlock the layer and release any clipping mask first.');
+    }
+    const bounds = source.boundsNoEffects;
+    if (!bounds) throw new Error('Cannot read source layer pixel bounds.');
+    const region = { left: Math.floor(bounds.left), top: Math.floor(bounds.top),
+        right: Math.ceil(bounds.right), bottom: Math.ceil(bounds.bottom) };
+    if (region.left >= region.right || region.top >= region.bottom) {
+        throw new Error('The selected layer contains no visible pixel extent.');
+    }
+
+    let historyToken = null;
+    try {
+        stage = 'Scanning alpha tiles';
+        context.reportProgress({ value: 0.02, commandName: 'Reading alpha in small tiles' });
+        const result = await scanAlpha(doc, source, region, context);
+        const islands = result.islands;
+        const components = result.components;
+        if (islands.length < 2) {
+            return { message: 'No changes made.\n\n' +
+                'Separate areas: ' + islands.length + '\n' +
+                'Alpha-positive pixels: ' + components.alphaPixels + '\n' +
+                'Source bounds: ' + (region.right - region.left) + ' × ' +
+                (region.bottom - region.top) + ' px\n\n' +
+                (islands.length === 1 ? 'All visible pixels are connected. Check for thin alpha bridges or raise alphaThreshold.' :
+                    'No separate objects detected. Check alpha or minPixels.') };
+        }
+        if (!result.componentSize || [8, 16, 32].indexOf(result.componentSize) === -1) {
+            throw new Error('Unsupported source component depth: ' + result.componentSize);
+        }
+        checkCancelled(context);
+
+        // Calculate total work for accurate progress reporting.
+        let totalTiles = 0;
+        for (let i = 0; i < islands.length; i++) {
+            const a = islands[i];
+            totalTiles += Math.ceil((a.right - a.left) / SETTINGS.outputTileWidth) *
+                Math.ceil((a.bottom - a.top) / SETTINGS.outputTileHeight);
+        }
+        let doneTiles = 0;
+        let totalWrittenTiles = 0;
+        const newLayers = [];
+
+        stage = 'Starting undo history';
+        historyToken = await context.hostControl.suspendHistory({
+            documentID: doc.id, name: 'Separate ' + islands.length + ' stickers'
+        });
+        for (let i = 0; i < islands.length; i++) {
+            checkCancelled(context);
+            stage = 'Creating sticker layer ' + (i + 1) + '/' + islands.length;
+            context.reportProgress({ value: 0.46 + 0.5 * doneTiles / totalTiles,
+                commandName: stage });
+            const layer = await doc.createLayer(constants.LayerKind.NORMAL, {
+                name: 'Sticker ' + String(i + 1).padStart(3, '0'),
+                blendMode: source.blendMode,
+                opacity: source.opacity
+            });
+            if (!layer) throw new Error('Failed to create layer for sticker ' + (i + 1));
+            layer.fillOpacity = source.fillOpacity;
+            stage = 'Writing sticker ' + (i + 1) + '/' + islands.length;
+            totalWrittenTiles += await writeSticker(doc, source, layer, region, islands[i],
+                components, result, context, () => {
+                    doneTiles++;
+                    context.reportProgress({ value: 0.46 + 0.5 * doneTiles / totalTiles,
+                        commandName: 'Writing sticker ' + (i + 1) + '/' + islands.length });
+                });
+            newLayers.push(layer);
+        }
+
+        stage = 'Grouping sticker layers';
+        context.reportProgress({ value: 0.97, commandName: stage });
+        const group = await doc.createLayerGroup({
+            name: source.name + ' — separated stickers', fromLayers: newLayers
+        });
+        if (!group || !group.layers || group.layers.length !== newLayers.length) {
+            throw new Error('Grouping verification failed. Expected ' + newLayers.length + ' layers.');
+        }
+        stage = 'Hiding original layer';
+        source.visible = false;
+        await context.hostControl.resumeHistory(historyToken, true);
+        historyToken = null;
+        context.reportProgress({ value: 1, commandName: 'Finished' });
+        return { message: 'Sticker Layer Splitter v1.2 — complete\n\n' +
+            'Sticker layers created: ' + newLayers.length + '\n' +
+            'Alpha-positive pixels: ' + components.alphaPixels + '\n' +
+            'Source bounds: ' + (region.right - region.left) + ' × ' +
+            (region.bottom - region.top) + ' px\n' +
+            'Horizontal alpha runs: ' + components.parent.length + '\n' +
+            'Pixel tiles written: ' + totalWrittenTiles + '\n' +
+            'Group: ' + group.name + '\nOriginal layer: preserved, hidden.' };
+    } catch (error) {
+        if (historyToken) {
+            try {
+                await context.hostControl.resumeHistory(historyToken, false);
+                historyToken = null;
+            } catch (undoError) {
+                throw new Error('FAILED AT: ' + stage + '\n' + errorText(error) +
+                    '\n\nRollback also failed: ' + errorText(undoError) +
+                    '\nUse History / Undo before continuing.');
+            }
+        }
+        throw new Error('FAILED AT: ' + stage + '\n' + errorText(error));
+    }
+}
+
+// Top-level await is required for .psjs (UXP scripts).
+try {
+    const finished = await core.executeAsModal(runSplit, {
+        commandName: 'Sticker Layer Splitter v1.2', timeOut: 10000
+    });
+    await core.showAlert(finished && finished.message ? finished.message : 'Finished.');
+} catch (error) {
+    console.error('Sticker Layer Splitter v1.2:', error);
+    await core.showAlert('Sticker Layer Splitter v1.2\n\n' + errorText(error));
+}
